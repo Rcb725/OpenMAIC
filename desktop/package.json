@@ -1,6 +1,6 @@
 {
   "name": "openmaic-desktop",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "private": true,
   "description": "OpenMAIC Windows desktop application",
   "main": "main.js",
@@ -40,6 +40,10 @@
       {
         "from": "resources/runtime",
         "to": "runtime"
+      },
+      {
+        "from": "scripts/windows-speech.ps1",
+        "to": "speech/windows-speech.ps1"
       }
     ],
     "win": {

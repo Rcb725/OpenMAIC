@@ -7,7 +7,7 @@ import { useModelCapabilities } from '@/lib/model-settings/use-model-settings';
 // Web Speech API support is constant per environment, so subscribing is a no-op.
 const subscribe = () => () => {};
 const getBrowserSpeechSupported = () =>
-  !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+  !!(window.SpeechRecognition || window.webkitSpeechRecognition || window.openmaicDesktop?.speech);
 
 /**
  * Single source of truth for "can the user use ASR right now".

@@ -235,6 +235,36 @@ describe('recorder resource lifetime', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('uses Windows dictation in the desktop shell without Chromium Web Speech', async () => {
+    capabilities.mockResolvedValue({ asr: { registryId: 'browser-native' } });
+    const start = vi.fn().mockResolvedValue({ sessionId: 'windows-1', engine: 'windows' });
+    const stop = vi.fn().mockResolvedValue({ text: '本地语音输入' });
+    const cancel = vi.fn().mockResolvedValue(true);
+    vi.stubGlobal('openmaicDesktop', { speech: { start, stop, cancel } });
+    await mount();
+
+    await act(async () => recorder.startRecording());
+    expect(start).toHaveBeenCalledWith({ language: 'en' });
+    expect(recorder.isRecording).toBe(true);
+    await act(async () => recorder.stopRecording());
+    await vi.waitFor(() => expect(onTranscription).toHaveBeenCalledWith('本地语音输入'));
+    expect(stop).toHaveBeenCalledWith('windows-1');
+    expect(recorder.isProcessing).toBe(false);
+  });
+
+  it('cancels a Windows dictation session when recording is cancelled', async () => {
+    capabilities.mockResolvedValue({ asr: { registryId: 'browser-native' } });
+    const start = vi.fn().mockResolvedValue({ sessionId: 'windows-2', engine: 'windows' });
+    const cancel = vi.fn().mockResolvedValue(true);
+    vi.stubGlobal('openmaicDesktop', {
+      speech: { start, stop: vi.fn(), cancel },
+    });
+    await mount();
+    await act(async () => recorder.startRecording());
+    act(() => recorder.cancelRecording());
+    expect(cancel).toHaveBeenCalledWith('windows-2');
+  });
+
   it('cancels pending permission without allowing its late result to replace a newer recording', async () => {
     const oldMic = microphone();
     const newMic = microphone();

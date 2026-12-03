@@ -13,9 +13,15 @@ const HEALTH_URL = SERVER_ORIGIN + '/api/health';
 const COMPOSE_PROJECT = 'openmaic';
 const APP_IMAGE = 'openmaic-openmaic:latest';
 const POSTGRES_IMAGE = 'postgres:16-alpine';
+const MODEL_CONFIG_URL = SERVER_ORIGIN + '/api/model-config';
+const DESKTOP_SPEECH_PROVIDERS = {
+  tts: { providerId: 'browser-native-tts', preset: 'browser-native-tts' },
+  asr: { providerId: 'browser-native', preset: 'browser-native' },
+};
 
 let mainWindow = null;
 let bootstrapPromise = null;
+const desktopSpeechSessions = new Map();
 
 app.setName(APP_NAME);
 
@@ -53,7 +59,14 @@ function runtimeRoot() {
 
 function dockerBinary() {
   const candidates = [
-    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Docker', 'Docker', 'resources', 'bin', 'docker.exe'),
+    path.join(
+      process.env.ProgramFiles || 'C:\\Program Files',
+      'Docker',
+      'Docker',
+      'resources',
+      'bin',
+      'docker.exe',
+    ),
     path.join(process.env.LOCALAPPDATA || '', 'Docker', 'resources', 'bin', 'docker.exe'),
   ];
   return candidates.find((candidate) => candidate && fs.existsSync(candidate)) || 'docker';
@@ -61,7 +74,12 @@ function dockerBinary() {
 
 function dockerDesktopBinary() {
   const candidates = [
-    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Docker', 'Docker', 'Docker Desktop.exe'),
+    path.join(
+      process.env.ProgramFiles || 'C:\\Program Files',
+      'Docker',
+      'Docker',
+      'Docker Desktop.exe',
+    ),
     path.join(process.env.LOCALAPPDATA || '', 'Docker', 'Docker Desktop.exe'),
   ];
   return candidates.find((candidate) => candidate && fs.existsSync(candidate)) || null;
@@ -145,7 +163,11 @@ async function ensureDocker() {
     );
   }
 
-  sendStatus({ state: 'working', status: '正在启动 Docker Desktop…', detail: '首次启动可能需要几十秒。' });
+  sendStatus({
+    state: 'working',
+    status: '正在启动 Docker Desktop…',
+    detail: '首次启动可能需要几十秒。',
+  });
   try {
     const child = spawn(desktop, [], { detached: true, stdio: 'ignore' });
     child.unref();
@@ -158,32 +180,44 @@ async function ensureDocker() {
     await delay(3000);
     if (await dockerIsReady()) return;
   }
-  throw new Error('Docker Desktop 没有在预期时间内就绪。请确认 Docker Desktop 已完成启动，然后点击“重试”。');
+  throw new Error(
+    'Docker Desktop 没有在预期时间内就绪。请确认 Docker Desktop 已完成启动，然后点击“重试”。',
+  );
 }
 
-function requestJson(url, timeoutMs) {
+function requestJson(url, timeoutMs, options) {
   const wait = timeoutMs || 3000;
+  const settings = options || {};
   return new Promise((resolve, reject) => {
-    const request = http.get(url, { timeout: wait }, (response) => {
-      let body = '';
-      response.setEncoding('utf8');
-      response.on('data', (chunk) => {
-        body = (body + chunk).slice(-200000);
-      });
-      response.on('end', () => {
-        if (response.statusCode !== 200) {
-          reject(new Error('HTTP ' + response.statusCode));
-          return;
-        }
-        try {
-          resolve(JSON.parse(body));
-        } catch (error) {
-          reject(error);
-        }
-      });
-    });
+    const headers = settings.body
+      ? { 'Content-Type': 'application/json', ...(settings.headers || {}) }
+      : settings.headers;
+    const request = http.request(
+      url,
+      { method: settings.method || 'GET', headers, timeout: wait },
+      (response) => {
+        let body = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk) => {
+          body = (body + chunk).slice(-200000);
+        });
+        response.on('end', () => {
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            reject(new Error('HTTP ' + response.statusCode));
+            return;
+          }
+          try {
+            resolve(JSON.parse(body));
+          } catch (error) {
+            reject(error);
+          }
+        });
+      },
+    );
     request.on('timeout', () => request.destroy(new Error('请求超时')));
     request.on('error', reject);
+    if (settings.body) request.write(JSON.stringify(settings.body));
+    request.end();
   });
 }
 
@@ -193,6 +227,48 @@ async function serverIsHealthy() {
     return health && health.success === true && health.status === 'ok';
   } catch {
     return false;
+  }
+}
+
+/**
+ * A fresh desktop installation has no speech providers. Enable the platform's
+ * own speech only when the user has never configured that capability; an
+ * explicit provider, a deliberately disabled slot, or a locked slot wins.
+ */
+async function enableDesktopSpeechDefaults() {
+  let view;
+  try {
+    view = await requestJson(MODEL_CONFIG_URL, 10000);
+  } catch (error) {
+    log('desktop speech defaults were not read', error && error.message ? error.message : error);
+    return;
+  }
+  if (!view || typeof view.revision !== 'number' || !Array.isArray(view.slots)) return;
+
+  const apply = async (change) => {
+    view = await requestJson(MODEL_CONFIG_URL, 10000, {
+      method: 'PUT',
+      body: { revision: view.revision, change },
+    });
+  };
+
+  try {
+    for (const slotId of ['tts', 'asr']) {
+      const provider = DESKTOP_SPEECH_PROVIDERS[slotId];
+      const slot = view.slots.find((entry) => entry.slot === slotId);
+      if (!slot || slot.locked || slot.source?.kind !== 'unconfigured') continue;
+      if (!view.providers?.some((entry) => entry.id === provider.providerId)) {
+        await apply({ kind: 'provider', id: provider.providerId, preset: provider.preset });
+      }
+      const current = view.slots.find((entry) => entry.slot === slotId);
+      if (!current || current.locked || current.source?.kind !== 'unconfigured') continue;
+      await apply({ kind: 'slots', set: { [slotId]: provider.providerId } });
+      log('enabled desktop speech default', slotId, provider.providerId);
+    }
+  } catch (error) {
+    // Speech is optional; an older server or a restricted deployment must not
+    // stop the desktop application from opening.
+    log('desktop speech defaults were not applied', error && error.message ? error.message : error);
   }
 }
 
@@ -246,7 +322,8 @@ async function prepareRuntime() {
     const password = existingPassword || randomAlphaNumeric(32);
     fs.writeFileSync(
       envPath,
-      'PERSISTENCE_POSTGRES_PASSWORD=' + password +
+      'PERSISTENCE_POSTGRES_PASSWORD=' +
+        password +
         '\nOPENMAIC_PORT=3000\nOPENMAIC_PUBLISH_ADDRESS=127.0.0.1\n',
       { encoding: 'utf8', mode: 0o600 },
     );
@@ -277,7 +354,11 @@ async function ensureImage(tag, archivePath) {
   if (!fs.existsSync(archivePath)) {
     throw new Error('缺少应用镜像文件：' + archivePath);
   }
-  sendStatus({ state: 'working', status: '正在导入 ' + tag + '…', detail: '仅首次启动需要，请稍候。' });
+  sendStatus({
+    state: 'working',
+    status: '正在导入 ' + tag + '…',
+    detail: '仅首次启动需要，请稍候。',
+  });
   await runDocker(['load', '-i', archivePath], { timeoutMs: 900000 });
 }
 
@@ -298,7 +379,16 @@ function configuredPostgresPassword(runtime) {
 
 async function startContainers(runtime) {
   await runDocker(
-    ['compose', '-p', COMPOSE_PROJECT, '-f', path.join(runtime, 'docker-compose.yml'), 'up', '-d', '--no-build'],
+    [
+      'compose',
+      '-p',
+      COMPOSE_PROJECT,
+      '-f',
+      path.join(runtime, 'docker-compose.yml'),
+      'up',
+      '-d',
+      '--no-build',
+    ],
     { cwd: runtime, timeoutMs: 300000 },
   );
 
@@ -309,15 +399,40 @@ async function startContainers(runtime) {
   const password = configuredPostgresPassword(runtime);
   await runDocker(
     [
-      'compose', '-p', COMPOSE_PROJECT, '-f', path.join(runtime, 'docker-compose.yml'),
-      'exec', '-T', '-e', 'PGPASSWORD=' + password,
-      'postgres', 'psql', '-h', '127.0.0.1', '-U', 'openmaic', '-d', 'openmaic',
-      '-v', 'ON_ERROR_STOP=1', '-c', 'ALTER ROLE openmaic WITH PASSWORD \'' + password + '\';',
+      'compose',
+      '-p',
+      COMPOSE_PROJECT,
+      '-f',
+      path.join(runtime, 'docker-compose.yml'),
+      'exec',
+      '-T',
+      '-e',
+      'PGPASSWORD=' + password,
+      'postgres',
+      'psql',
+      '-h',
+      '127.0.0.1',
+      '-U',
+      'openmaic',
+      '-d',
+      'openmaic',
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-c',
+      "ALTER ROLE openmaic WITH PASSWORD '" + password + "';",
     ],
     { cwd: runtime, timeoutMs: 30000 },
   );
   await runDocker(
-    ['compose', '-p', COMPOSE_PROJECT, '-f', path.join(runtime, 'docker-compose.yml'), 'restart', 'openmaic'],
+    [
+      'compose',
+      '-p',
+      COMPOSE_PROJECT,
+      '-f',
+      path.join(runtime, 'docker-compose.yml'),
+      'restart',
+      'openmaic',
+    ],
     { cwd: runtime, timeoutMs: 60000 },
   );
 }
@@ -335,12 +450,184 @@ async function waitForServer() {
     });
     await delay(2000);
   }
-  throw new Error('OpenMAIC 服务未能在 3 分钟内就绪。请打开 Docker Desktop 查看容器状态，或点击“重试”。');
+  throw new Error(
+    'OpenMAIC 服务未能在 3 分钟内就绪。请打开 Docker Desktop 查看容器状态，或点击“重试”。',
+  );
 }
 
 async function loadApplication() {
   sendStatus({ state: 'ready', status: '正在打开 OpenMAIC…', detail: '' });
   await mainWindow.loadURL(SERVER_ORIGIN);
+}
+
+function desktopSpeechScript() {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, 'speech', 'windows-speech.ps1')
+    : path.join(__dirname, 'scripts', 'windows-speech.ps1');
+}
+
+function powershellBinary() {
+  return path.join(
+    process.env.SystemRoot || 'C:\\Windows',
+    'System32',
+    'WindowsPowerShell',
+    'v1.0',
+    'powershell.exe',
+  );
+}
+
+function trustedDesktopRequest(event) {
+  const url = event.senderFrame && event.senderFrame.url;
+  return !!url && url.indexOf(SERVER_ORIGIN) === 0;
+}
+
+function startDesktopSpeech(language) {
+  if (desktopSpeechSessions.size > 0) {
+    throw new Error('Windows 语音识别已经在运行。');
+  }
+  const script = desktopSpeechScript();
+  if (!fs.existsSync(script)) throw new Error('桌面应用缺少 Windows 语音识别组件。');
+
+  const id = crypto.randomUUID();
+  const child = spawn(
+    powershellBinary(),
+    [
+      '-NoLogo',
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-File',
+      script,
+      '-Language',
+      language || 'zh-CN',
+    ],
+    { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+
+  const session = {
+    id,
+    child,
+    closeTimer: null,
+    text: '',
+    error: '',
+    started: false,
+    stdout: '',
+    stderr: '',
+    resolveStarted: null,
+    rejectStarted: null,
+    closedPromise: null,
+    resolveClosed: null,
+  };
+  session.closedPromise = new Promise((resolve) => {
+    session.resolveClosed = resolve;
+  });
+  const startedPromise = new Promise((resolve, reject) => {
+    session.resolveStarted = resolve;
+    session.rejectStarted = reject;
+  });
+
+  const acceptLines = (chunk) => {
+    session.stdout += chunk;
+    const lines = session.stdout.split(/\r?\n/);
+    session.stdout = lines.pop() || '';
+    for (const line of lines) {
+      let message;
+      try {
+        message = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (message.type === 'started' && !session.started) {
+        session.started = true;
+        session.resolveStarted({ sessionId: id, engine: 'windows' });
+      } else if (message.type === 'result' && typeof message.text === 'string') {
+        session.text += message.text;
+      } else if (message.type === 'error') {
+        session.error =
+          typeof message.message === 'string' ? message.message : 'Windows 语音识别失败。';
+        if (!session.started) session.rejectStarted(new Error(session.error));
+      }
+    }
+  };
+
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', acceptLines);
+  child.stderr.on('data', (chunk) => {
+    session.stderr = (session.stderr + chunk).slice(-4000);
+  });
+  child.on('error', (error) => {
+    session.error = error.message;
+    if (!session.started) session.rejectStarted(error);
+  });
+  child.on('close', (code) => {
+    if (session.stdout.trim()) acceptLines('\n');
+    if (!session.started) {
+      session.rejectStarted(
+        new Error(
+          session.error ||
+            session.stderr.trim() ||
+            'Windows 语音识别没有启动（退出码 ' + code + '）。',
+        ),
+      );
+    }
+    // Let any final stdout chunks reach acceptLines before the result is read.
+    session.closeTimer = setTimeout(() => closeDesktopSpeech(session), 100);
+  });
+
+  const timeout = setTimeout(() => {
+    if (session.started) return;
+    session.error = 'Windows 语音识别启动超时。';
+    session.rejectStarted(new Error(session.error));
+    try {
+      child.kill();
+    } catch {
+      // The process may already have exited.
+    }
+  }, 10000);
+  void startedPromise.finally(() => clearTimeout(timeout));
+  desktopSpeechSessions.set(id, session);
+  return startedPromise;
+}
+
+/**
+ * The recognizer writes its protocol to stdout. A child that exits on its own
+ * (for example when Windows ends a dictation session) must not leave the
+ * renderer's promise pending until the user tries to stop it again.
+ */
+function closeDesktopSpeech(session) {
+  if (session.closeTimer) {
+    clearTimeout(session.closeTimer);
+    session.closeTimer = null;
+  }
+  session.resolveClosed();
+  desktopSpeechSessions.delete(session.id);
+}
+
+async function stopDesktopSpeech(id) {
+  const session = desktopSpeechSessions.get(id);
+  if (!session) return { text: '' };
+  try {
+    session.child.kill();
+  } catch {
+    // A recognizer that already ended needs no signal.
+  }
+  await session.closedPromise;
+  return {
+    text: session.text,
+    ...(session.error ? { error: session.error } : {}),
+  };
+}
+
+function cancelDesktopSpeech(id) {
+  const session = desktopSpeechSessions.get(id);
+  if (!session) return;
+  try {
+    session.child.kill();
+  } catch {
+    // Cancellation is best effort when the process has already stopped.
+  }
 }
 
 async function bootstrap() {
@@ -354,6 +641,7 @@ async function bootstrap() {
       sendStatus({ state: 'working', status: '正在检查 OpenMAIC 服务…', detail: '' });
       if (await serverIsHealthy()) {
         log('existing server is healthy');
+        await enableDesktopSpeechDefaults();
         await loadApplication();
         return;
       }
@@ -364,12 +652,18 @@ async function bootstrap() {
       await startContainers(runtime);
       await waitForServer();
       log('server is healthy');
+      await enableDesktopSpeechDefaults();
       await loadApplication();
     } catch (error) {
       log('bootstrap failed', error && error.stack ? error.stack : error);
       let message = error && error.message ? error.message : String(error);
-      if (/cannot connect to the docker daemon|failed to connect to the docker api|dockerdesktoplinuxengine/i.test(message)) {
-        message = 'Docker Desktop 没有运行或尚未完成启动。\n\n请打开 Docker Desktop，等待它显示 Running，然后点击“重试”。';
+      if (
+        /cannot connect to the docker daemon|failed to connect to the docker api|dockerdesktoplinuxengine/i.test(
+          message,
+        )
+      ) {
+        message =
+          'Docker Desktop 没有运行或尚未完成启动。\n\n请打开 Docker Desktop，等待它显示 Running，然后点击“重试”。';
       }
       sendStatus({ state: 'error', status: 'OpenMAIC 启动失败', message });
     } finally {
@@ -393,17 +687,21 @@ function configureWebContents(webContents) {
     if (/^https?:/i.test(url)) void shell.openExternal(url);
   });
 
-  webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
-    if (!isMainFrame || errorCode === -3 || validatedURL.indexOf(SERVER_ORIGIN) !== 0) return;
-    log('page load failed', errorCode, errorDescription, validatedURL);
-    void mainWindow.loadFile(path.join(__dirname, 'loading.html')).then(() => {
-      sendStatus({
-        state: 'error',
-        status: '页面加载失败',
-        message: (errorDescription || '无法打开 OpenMAIC') + '（' + errorCode + '）\n\n请点击“重试”。',
+  webContents.on(
+    'did-fail-load',
+    (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3 || validatedURL.indexOf(SERVER_ORIGIN) !== 0) return;
+      log('page load failed', errorCode, errorDescription, validatedURL);
+      void mainWindow.loadFile(path.join(__dirname, 'loading.html')).then(() => {
+        sendStatus({
+          state: 'error',
+          status: '页面加载失败',
+          message:
+            (errorDescription || '无法打开 OpenMAIC') + '（' + errorCode + '）\n\n请点击“重试”。',
+        });
       });
-    });
-  });
+    },
+  );
 }
 
 function createWindow() {
@@ -445,13 +743,35 @@ if (!hasSingleInstanceLock) {
 
   app.whenReady().then(() => {
     Menu.setApplicationMenu(null);
-    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
-      const trusted = details.requestingUrl && details.requestingUrl.indexOf(SERVER_ORIGIN) === 0;
-      callback(trusted && ['media', 'clipboard-read', 'clipboard-sanitized-write'].includes(permission));
+    session.defaultSession.setPermissionRequestHandler(
+      (webContents, permission, callback, details) => {
+        const trusted = details.requestingUrl && details.requestingUrl.indexOf(SERVER_ORIGIN) === 0;
+        callback(
+          trusted && ['media', 'clipboard-read', 'clipboard-sanitized-write'].includes(permission),
+        );
+      },
+    );
+    ipcMain.handle('desktop-speech:start', (event, options) => {
+      if (!trustedDesktopRequest(event)) throw new Error('Speech request refused.');
+      return startDesktopSpeech(
+        options && typeof options.language === 'string' ? options.language : '',
+      );
+    });
+    ipcMain.handle('desktop-speech:stop', (event, sessionId) => {
+      if (!trustedDesktopRequest(event) || typeof sessionId !== 'string') {
+        throw new Error('Speech request refused.');
+      }
+      return stopDesktopSpeech(sessionId);
+    });
+    ipcMain.handle('desktop-speech:cancel', (event, sessionId) => {
+      if (!trustedDesktopRequest(event) || typeof sessionId !== 'string') return false;
+      cancelDesktopSpeech(sessionId);
+      return true;
     });
     ipcMain.on('retry-bootstrap', () => {
       if (bootstrapPromise) return;
-      if (mainWindow) void mainWindow.loadFile(path.join(__dirname, 'loading.html')).then(() => bootstrap());
+      if (mainWindow)
+        void mainWindow.loadFile(path.join(__dirname, 'loading.html')).then(() => bootstrap());
     });
     createWindow();
   });

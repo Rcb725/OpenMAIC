@@ -11,4 +11,11 @@ interface BrowserSpeechRecognitionConstructor {
 interface Window {
   SpeechRecognition?: BrowserSpeechRecognitionConstructor;
   webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor;
+  openmaicDesktop?: {
+    speech?: {
+      start(options: { language: string }): Promise<{ sessionId: string; engine: string }>;
+      stop(sessionId: string): Promise<{ text: string; error?: string }>;
+      cancel(sessionId: string): Promise<boolean>;
+    };
+  };
 }

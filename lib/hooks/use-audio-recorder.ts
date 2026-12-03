@@ -66,6 +66,7 @@ export function useAudioRecorder(options: UseAudioRecorderOptions = {}) {
   const sessionRef = useRef(0);
   const streamRef = useRef<MediaStream | null>(null);
   const transcriptionAbortRef = useRef<AbortController | null>(null);
+  const desktopSpeechSessionRef = useRef<string | null>(null);
 
   const isCurrentSession = useCallback(
     (session: number) => mountedRef.current && sessionRef.current === session,
@@ -84,6 +85,11 @@ export function useAudioRecorder(options: UseAudioRecorderOptions = {}) {
     clearRecordingTimer();
     transcriptionAbortRef.current?.abort();
     transcriptionAbortRef.current = null;
+    const desktopSessionId = desktopSpeechSessionRef.current;
+    desktopSpeechSessionRef.current = null;
+    if (desktopSessionId) {
+      void window.openmaicDesktop?.speech?.cancel(desktopSessionId);
+    }
     const recognition = speechRecognitionRef.current;
     speechRecognitionRef.current = null;
     if (recognition) {
@@ -181,6 +187,27 @@ export function useAudioRecorder(options: UseAudioRecorderOptions = {}) {
     [onTranscription, onError, isCurrentSession],
   );
 
+  const startDesktopSpeech = useCallback(
+    async (session: number, language: string) => {
+      const speech = typeof window !== 'undefined' ? window.openmaicDesktop?.speech : undefined;
+      if (!speech) return false;
+      const started = await speech.start({ language });
+      if (!isCurrentSession(session)) {
+        if (started?.sessionId) void speech.cancel(started.sessionId);
+        return true;
+      }
+      desktopSpeechSessionRef.current = started.sessionId;
+      setIsStarting(false);
+      setIsRecording(true);
+      setRecordingTime(0);
+      timerRef.current = setInterval(() => {
+        setRecordingTime((prev) => prev + 1);
+      }, 1000);
+      return true;
+    },
+    [isCurrentSession],
+  );
+
   // Start recording
   const startRecording = useCallback(async () => {
     // Synchronous lock — React state is async so isRecording may be stale
@@ -188,6 +215,7 @@ export function useAudioRecorder(options: UseAudioRecorderOptions = {}) {
     const session = ++sessionRef.current;
     busyRef.current = true;
     setIsStarting(true);
+    let attemptedDesktopSpeech = false;
     try {
       // Get current ASR configuration
       if (typeof window !== 'undefined') {
@@ -202,6 +230,14 @@ export function useAudioRecorder(options: UseAudioRecorderOptions = {}) {
           return;
         }
         const asrLanguage = setup.language;
+
+        // The packaged Windows app provides the OS dictation engine. Chromium's
+        // Web Speech endpoint is not available in the embedded app and reports
+        // a generic "network" error, so use the native bridge first.
+        if (setup.providerId === 'browser-native') {
+          attemptedDesktopSpeech = !!window.openmaicDesktop?.speech;
+          if (await startDesktopSpeech(session, asrLanguage)) return;
+        }
 
         // Use browser native ASR if configured
         if (setup.providerId === 'browser-native') {
@@ -379,7 +415,13 @@ export function useAudioRecorder(options: UseAudioRecorderOptions = {}) {
       setIsRecording(false);
       setIsProcessing(false);
       log.error('Failed to start recording:', error);
-      onError?.('无法访问麦克风，请检查权限设置');
+      onError?.(
+        attemptedDesktopSpeech
+          ? error instanceof Error && error.message
+            ? error.message
+            : 'Windows 语音识别失败'
+          : '无法访问麦克风，请检查权限设置',
+      );
     }
   }, [
     onTranscription,
@@ -390,10 +432,41 @@ export function useAudioRecorder(options: UseAudioRecorderOptions = {}) {
     isCurrentSession,
     releaseResources,
     clearRecordingTimer,
+    startDesktopSpeech,
   ]);
 
   // Explicit stop preserves the final transcription; cancellation discards it.
   const stopRecording = useCallback(() => {
+    const desktopSessionId = desktopSpeechSessionRef.current;
+    const speech = typeof window !== 'undefined' ? window.openmaicDesktop?.speech : undefined;
+    if (desktopSessionId && speech) {
+      desktopSpeechSessionRef.current = null;
+      setIsRecording(false);
+      setIsProcessing(true);
+      clearRecordingTimer();
+      const session = sessionRef.current;
+      void speech
+        .stop(desktopSessionId)
+        .then((result) => {
+          if (!isCurrentSession(session)) return;
+          const text = result?.text?.trim();
+          if (result?.error) throw new Error(result.error);
+          if (text) onTranscription?.(text);
+          else onError?.('未检测到语音，请重试');
+        })
+        .catch((error) => {
+          if (isCurrentSession(session)) {
+            onError?.(error instanceof Error ? error.message : 'Windows 语音识别失败');
+          }
+        })
+        .finally(() => {
+          if (!isCurrentSession(session)) return;
+          busyRef.current = false;
+          setIsProcessing(false);
+          setRecordingTime(0);
+        });
+      return;
+    }
     if (speechRecognitionRef.current) {
       setIsProcessing(true);
       speechRecognitionRef.current.stop();
@@ -410,7 +483,7 @@ export function useAudioRecorder(options: UseAudioRecorderOptions = {}) {
       setIsProcessing(true);
       clearRecordingTimer();
     }
-  }, [clearRecordingTimer]);
+  }, [clearRecordingTimer, isCurrentSession, onError, onTranscription]);
 
   const cancelRecording = useCallback(() => {
     sessionRef.current += 1;

@@ -76,11 +76,46 @@ export function ASRSettings({ view, apply, entry }: ServicePanelProps) {
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
   const [testMessage, setTestMessage] = useState('');
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Web Speech API is vendor-prefixed.
+  const speechRecognitionRef = useRef<any>(null);
+  const desktopSpeechSessionRef = useRef<string | null>(null);
 
   const canTest = isBrowser || !!entry.provider;
 
   const handleToggleASRRecording = async () => {
     if (isRecording) {
+      const desktopSessionId = desktopSpeechSessionRef.current;
+      const desktopSpeech = window.openmaicDesktop?.speech;
+      if (desktopSessionId && desktopSpeech) {
+        desktopSpeechSessionRef.current = null;
+        setIsRecording(false);
+        setIsProcessing(true);
+        try {
+          const result = await desktopSpeech.stop(desktopSessionId);
+          if (result.error) throw new Error(result.error);
+          if (result.text.trim()) {
+            setASRResult(result.text.trim());
+            setTestStatus('success');
+            setTestMessage(t('settings.asrTestSuccess'));
+          } else {
+            setTestStatus('error');
+            setTestMessage(t('settings.asrNoTranscription'));
+          }
+        } catch (error) {
+          setTestStatus('error');
+          setTestMessage(
+            `${t('settings.asrTestFailed')}: ${
+              error instanceof Error ? error.message : t('settings.asrTestFailed')
+            }`,
+          );
+        } finally {
+          setIsProcessing(false);
+        }
+        return;
+      }
+      const recognition = speechRecognitionRef.current;
+      speechRecognitionRef.current = null;
+      recognition?.stop();
       if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
         mediaRecorderRef.current.stop();
       }
@@ -92,6 +127,23 @@ export function ASRSettings({ view, apply, entry }: ServicePanelProps) {
     setTestMessage('');
 
     if (isBrowser) {
+      const desktopSpeech = window.openmaicDesktop?.speech;
+      if (desktopSpeech) {
+        try {
+          const started = await desktopSpeech.start({ language: effectiveLanguage });
+          desktopSpeechSessionRef.current = started.sessionId;
+          setIsRecording(true);
+        } catch (error) {
+          log.error('Windows ASR test failed to start:', error);
+          setTestStatus('error');
+          setTestMessage(
+            error instanceof Error && error.message
+              ? `${t('settings.asrTestFailed')}: ${error.message}`
+              : t('settings.asrTestFailed'),
+          );
+        }
+        return;
+      }
       const SpeechRecognitionCtor =
         (window as unknown as Record<string, unknown>).SpeechRecognition ||
         (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
@@ -102,6 +154,7 @@ export function ASRSettings({ view, apply, entry }: ServicePanelProps) {
       }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Vendor-prefixed API without standard typings
       const recognition = new (SpeechRecognitionCtor as new () => any)();
+      speechRecognitionRef.current = recognition;
       recognition.lang = effectiveLanguage;
       recognition.onresult = (event: {
         results: { [index: number]: { [index: number]: { transcript: string } } };
@@ -115,6 +168,7 @@ export function ASRSettings({ view, apply, entry }: ServicePanelProps) {
         setTestMessage(t('settings.asrTestFailed') + ': ' + event.error);
       };
       recognition.onend = () => {
+        speechRecognitionRef.current = null;
         setIsRecording(false);
       };
       recognition.start();
@@ -186,6 +240,37 @@ export function ASRSettings({ view, apply, entry }: ServicePanelProps) {
       setTestMessage(t('settings.microphoneAccessFailed'));
     }
   };
+
+  useEffect(
+    () => () => {
+      const desktopSessionId = desktopSpeechSessionRef.current;
+      desktopSpeechSessionRef.current = null;
+      if (desktopSessionId) void window.openmaicDesktop?.speech?.cancel(desktopSessionId);
+      const recognition = speechRecognitionRef.current;
+      speechRecognitionRef.current = null;
+      recognition?.abort();
+    },
+    [entry.id],
+  );
+
+  // The recorder keeps a synchronous lock until its final result arrives. If
+  // the page closes while Windows is still finishing the dictation, release it
+  // here so reopening the panel can start a fresh session.
+  useEffect(() => {
+    return () => {
+      const mediaRecorder = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
+      if (mediaRecorder) {
+        mediaRecorder.ondataavailable = null;
+        mediaRecorder.onstop = null;
+        try {
+          if (mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+        } catch {
+          // A recorder that already ended needs no cleanup.
+        }
+      }
+    };
+  }, []);
 
   return (
     <div className="space-y-6 max-w-3xl">

@@ -239,6 +239,36 @@ describe('speech consumers follow the current locale', () => {
     expect(recognitions.at(-1)?.lang).toBe('de-DE');
   });
 
+  it('uses Windows dictation for the browser ASR settings test', async () => {
+    const start = vi.fn().mockResolvedValue({ sessionId: 'settings-1', engine: 'windows' });
+    const stop = vi.fn().mockResolvedValue({ text: '语音测试通过' });
+    vi.stubGlobal('openmaicDesktop', {
+      speech: { start, stop, cancel: vi.fn().mockResolvedValue(true) },
+    });
+    const { host } = mount(
+      createElement(ASRSettings, {
+        view: modelSettingsViewFor({ asr: { registryId: 'browser-native' } }),
+        entry: { id: 'browser-native', registryId: 'browser-native', state: 'deployment' },
+        apply: vi.fn(),
+      }),
+    );
+    const button = () =>
+      [...host.querySelectorAll('button')].find((candidate) =>
+        candidate.textContent?.includes('settings.startRecording'),
+      )!;
+
+    await act(async () => button().click());
+    expect(start).toHaveBeenCalledWith({ language: 'de-DE' });
+    const stopButton = [...host.querySelectorAll('button')].find((candidate) =>
+      candidate.textContent?.includes('settings.stopRecording'),
+    )!;
+    await act(async () => stopButton.click());
+
+    expect(stop).toHaveBeenCalledWith('settings-1');
+    expect(host.querySelector('input')?.value).toBe('语音测试通过');
+    expect(recognitions).toHaveLength(0);
+  });
+
   it('previews browser speech with the current UI fallback and preserves explicit voices', async () => {
     const utterances: SpeechSynthesisUtterance[] = [];
     vi.stubGlobal(

@@ -28,6 +28,8 @@ Course data remains in the Docker volumes openmaic_openmaic-data and openmaic_op
 
 Model providers can be configured in the app under Settings. Editing %APPDATA%\OpenMAIC\runtime\openmaic.yml is also supported; restart the app after changing it.
 
+The Windows build enables the system's built-in speech synthesis and dictation as defaults only while those capabilities are still unconfigured. This lets generated courses speak through the installed Windows voice and lets the microphone button use Windows dictation without an additional API key. Choosing a managed speech provider in Settings replaces the corresponding default. If Windows has no dictation engine for the selected language, install the language speech pack from Windows Settings.
+
 ## Troubleshooting
 
 The app writes startup diagnostics to %APPDATA%\OpenMAIC\openmaic-desktop.log. If Docker Desktop is not running, the startup screen waits for it and offers a retry button.

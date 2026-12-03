@@ -287,6 +287,41 @@ async function ensureImages() {
   await ensureImage(POSTGRES_IMAGE, path.join(images, 'postgres.tar'));
 }
 
+function configuredPostgresPassword(runtime) {
+  const content = fs.readFileSync(path.join(runtime, '.env'), 'utf8');
+  const match = content.match(/^PERSISTENCE_POSTGRES_PASSWORD=([A-Za-z0-9]+)$/m);
+  if (!match) {
+    throw new Error('桌面版数据库配置中的 PERSISTENCE_POSTGRES_PASSWORD 缺失或格式无效。');
+  }
+  return match[1];
+}
+
+async function startContainers(runtime) {
+  await runDocker(
+    ['compose', '-p', COMPOSE_PROJECT, '-f', path.join(runtime, 'docker-compose.yml'), 'up', '-d', '--no-build'],
+    { cwd: runtime, timeoutMs: 300000 },
+  );
+
+  // PostgreSQL initializes its role password only for an empty data directory.
+  // A reinstall can therefore pair a new .env password with an existing volume.
+  // Reconcile the role before the application starts so settings and persistence
+  // keep working across reinstalls and upgrades.
+  const password = configuredPostgresPassword(runtime);
+  await runDocker(
+    [
+      'compose', '-p', COMPOSE_PROJECT, '-f', path.join(runtime, 'docker-compose.yml'),
+      'exec', '-T', '-e', 'PGPASSWORD=' + password,
+      'postgres', 'psql', '-h', '127.0.0.1', '-U', 'openmaic', '-d', 'openmaic',
+      '-v', 'ON_ERROR_STOP=1', '-c', 'ALTER ROLE openmaic WITH PASSWORD \'' + password + '\';',
+    ],
+    { cwd: runtime, timeoutMs: 30000 },
+  );
+  await runDocker(
+    ['compose', '-p', COMPOSE_PROJECT, '-f', path.join(runtime, 'docker-compose.yml'), 'restart', 'openmaic'],
+    { cwd: runtime, timeoutMs: 60000 },
+  );
+}
+
 async function waitForServer() {
   const deadline = Date.now() + 180000;
   let attempt = 0;
@@ -326,10 +361,7 @@ async function bootstrap() {
       const runtime = await prepareRuntime();
       await ensureImages();
       sendStatus({ state: 'working', status: '正在启动应用和数据库…', detail: '' });
-      await runDocker(
-        ['compose', '-p', COMPOSE_PROJECT, '-f', path.join(runtime, 'docker-compose.yml'), 'up', '-d', '--no-build'],
-        { cwd: runtime, timeoutMs: 300000 },
-      );
+      await startContainers(runtime);
       await waitForServer();
       log('server is healthy');
       await loadApplication();

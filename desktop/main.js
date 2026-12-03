@@ -6,6 +6,11 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
+const {
+  normalizeDesktopSettings,
+  shouldStopDockerDesktop,
+  shouldStopLocalStack,
+} = require('./resource-policy');
 
 const APP_NAME = 'OpenMAIC';
 const SERVER_ORIGIN = 'http://127.0.0.1:3000';
@@ -19,11 +24,109 @@ const DESKTOP_SPEECH_PROVIDERS = {
   asr: { providerId: 'browser-native', preset: 'browser-native' },
 };
 
+app.setName(APP_NAME);
+
 let mainWindow = null;
 let bootstrapPromise = null;
 const desktopSpeechSessions = new Map();
+function desktopSettingsPath() {
+  return path.join(app.getPath('userData'), 'desktop-settings.json');
+}
 
-app.setName(APP_NAME);
+const desktopSettings = loadDesktopSettings();
+let launchedDockerDesktop = false;
+let localStackStartedByApp = false;
+let shutdownPromise = null;
+let shutdownComplete = false;
+let cleanupStarted = false;
+
+function loadDesktopSettings() {
+  try {
+    return normalizeDesktopSettings(JSON.parse(fs.readFileSync(desktopSettingsPath(), 'utf8')));
+  } catch {
+    return normalizeDesktopSettings();
+  }
+}
+
+function saveDesktopSettings() {
+  fs.mkdirSync(app.getPath('userData'), { recursive: true });
+  fs.writeFileSync(desktopSettingsPath(), JSON.stringify(desktopSettings, null, 2) + '\n', {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+}
+
+async function runDockerDesktopCommand(command, timeoutMs) {
+  return runDocker(['desktop', command], { timeoutMs: timeoutMs || 30000 });
+}
+
+async function dockerHasRunningContainers() {
+  try {
+    const result = await runDocker(['ps', '-q'], { timeoutMs: 10000 });
+    return result.stdout.trim().length > 0;
+  } catch {
+    return true;
+  }
+}
+
+async function releaseLocalResources(options) {
+  const force = !!(options && options.force);
+  if (shutdownPromise) return shutdownPromise;
+  shutdownPromise = (async () => {
+    if (!localStackStartedByApp && !launchedDockerDesktop && !force) return;
+    if (!(await dockerIsReady())) return;
+
+    const runtime = runtimeRoot();
+    const composeFile = path.join(runtime, 'docker-compose.yml');
+    if (
+      shouldStopLocalStack({
+        force,
+        settings: desktopSettings,
+        stackOwnedByDesktop: localStackStartedByApp,
+      }) &&
+      fs.existsSync(composeFile)
+    ) {
+      try {
+        await runDocker(
+          ['compose', '-p', COMPOSE_PROJECT, '-f', composeFile, 'stop', 'openmaic', 'postgres'],
+          { cwd: runtime, timeoutMs: 60000 },
+        );
+        log('local OpenMAIC stack stopped');
+      } catch (error) {
+        log('could not stop local OpenMAIC stack', error && error.message ? error.message : error);
+      }
+    }
+
+    if (
+      shouldStopDockerDesktop({
+        settings: desktopSettings,
+        launchedByDesktop: launchedDockerDesktop,
+        otherContainersRunning: await dockerHasRunningContainers(),
+      })
+    ) {
+      try {
+        await runDockerDesktopCommand('stop', 60000);
+        log('Docker Desktop stopped after OpenMAIC exit');
+      } catch (error) {
+        log('could not stop Docker Desktop', error && error.message ? error.message : error);
+      }
+    }
+  })().finally(() => {
+    shutdownPromise = null;
+  });
+  return shutdownPromise;
+}
+
+async function prepareForExit() {
+  if (cleanupStarted) return;
+  cleanupStarted = true;
+  try {
+    await releaseLocalResources();
+  } finally {
+    shutdownComplete = true;
+    app.quit();
+  }
+}
 
 function log() {
   const parts = Array.prototype.slice.call(arguments);
@@ -169,9 +272,16 @@ async function ensureDocker() {
     detail: '首次启动可能需要几十秒。',
   });
   try {
-    const child = spawn(desktop, [], { detached: true, stdio: 'ignore' });
-    child.unref();
+    launchedDockerDesktop = true;
+    try {
+      await runDockerDesktopCommand('start', 30000);
+    } catch {
+      // Older Docker Desktop versions do not expose the desktop CLI.
+      const child = spawn(desktop, [], { detached: true, stdio: 'ignore' });
+      child.unref();
+    }
   } catch (error) {
+    launchedDockerDesktop = false;
     throw new Error('无法启动 Docker Desktop：' + error.message);
   }
 
@@ -391,50 +501,72 @@ async function startContainers(runtime) {
     ],
     { cwd: runtime, timeoutMs: 300000 },
   );
+  localStackStartedByApp = true;
 
   // PostgreSQL initializes its role password only for an empty data directory.
   // A reinstall can therefore pair a new .env password with an existing volume.
-  // Reconcile the role before the application starts so settings and persistence
-  // keep working across reinstalls and upgrades.
+  // Verify the saved password first. Healthy installs avoid a needless database
+  // query and application restart; only a reinstall with mismatched credentials
+  // needs the role to be reconciled.
   const password = configuredPostgresPassword(runtime);
-  await runDocker(
-    [
-      'compose',
-      '-p',
-      COMPOSE_PROJECT,
-      '-f',
-      path.join(runtime, 'docker-compose.yml'),
-      'exec',
-      '-T',
-      '-e',
-      'PGPASSWORD=' + password,
-      'postgres',
-      'psql',
-      '-h',
-      '127.0.0.1',
-      '-U',
-      'openmaic',
-      '-d',
-      'openmaic',
-      '-v',
-      'ON_ERROR_STOP=1',
-      '-c',
-      "ALTER ROLE openmaic WITH PASSWORD '" + password + "';",
-    ],
-    { cwd: runtime, timeoutMs: 30000 },
-  );
-  await runDocker(
-    [
-      'compose',
-      '-p',
-      COMPOSE_PROJECT,
-      '-f',
-      path.join(runtime, 'docker-compose.yml'),
-      'restart',
-      'openmaic',
-    ],
-    { cwd: runtime, timeoutMs: 60000 },
-  );
+  const compose = [
+    'compose',
+    '-p',
+    COMPOSE_PROJECT,
+    '-f',
+    path.join(runtime, 'docker-compose.yml'),
+  ];
+  try {
+    await runDocker(
+      [
+        ...compose,
+        'exec',
+        '-T',
+        '-e',
+        'PGPASSWORD=' + password,
+        'postgres',
+        'psql',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'openmaic',
+        '-d',
+        'openmaic',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-c',
+        'SELECT 1;',
+      ],
+      { cwd: runtime, timeoutMs: 30000 },
+    );
+  } catch {
+    await runDocker(
+      [
+        ...compose,
+        'exec',
+        '-T',
+        '-e',
+        'PGPASSWORD=' + password,
+        'postgres',
+        'psql',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'openmaic',
+        '-d',
+        'openmaic',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-c',
+        "ALTER ROLE openmaic WITH PASSWORD '" + password + "';",
+      ],
+      { cwd: runtime, timeoutMs: 30000 },
+    );
+    await runDocker([...compose, 'restart', 'openmaic'], {
+      cwd: runtime,
+      timeoutMs: 60000,
+    });
+  }
 }
 
 async function waitForServer() {
@@ -635,9 +767,6 @@ async function bootstrap() {
   bootstrapPromise = (async () => {
     try {
       log('bootstrap started');
-      sendStatus({ state: 'working', status: '正在检查 Docker Desktop…', detail: '' });
-      await ensureDocker();
-
       sendStatus({ state: 'working', status: '正在检查 OpenMAIC 服务…', detail: '' });
       if (await serverIsHealthy()) {
         log('existing server is healthy');
@@ -645,6 +774,9 @@ async function bootstrap() {
         await loadApplication();
         return;
       }
+
+      sendStatus({ state: 'working', status: '正在检查 Docker Desktop…', detail: '' });
+      await ensureDocker();
 
       const runtime = await prepareRuntime();
       await ensureImages();
@@ -704,6 +836,40 @@ function configureWebContents(webContents) {
   );
 }
 
+function installApplicationMenu() {
+  const resourceMenu = {
+    label: '资源',
+    submenu: [
+      {
+        label: '退出时停止本地服务',
+        type: 'checkbox',
+        checked: desktopSettings.stopLocalStackOnExit,
+        click(item) {
+          desktopSettings.stopLocalStackOnExit = item.checked;
+          saveDesktopSettings();
+        },
+      },
+      {
+        label: '退出时关闭本次启动的 Docker Desktop',
+        type: 'checkbox',
+        checked: desktopSettings.quitDockerIfStartedByApp,
+        click(item) {
+          desktopSettings.quitDockerIfStartedByApp = item.checked;
+          saveDesktopSettings();
+        },
+      },
+      { type: 'separator' },
+      {
+        label: '停止本地服务并释放内存',
+        click() {
+          void releaseLocalResources({ force: true });
+        },
+      },
+    ],
+  };
+  Menu.setApplicationMenu(Menu.buildFromTemplate([resourceMenu]));
+}
+
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1360,
@@ -742,7 +908,7 @@ if (!hasSingleInstanceLock) {
   });
 
   app.whenReady().then(() => {
-    Menu.setApplicationMenu(null);
+    installApplicationMenu();
     session.defaultSession.setPermissionRequestHandler(
       (webContents, permission, callback, details) => {
         const trusted = details.requestingUrl && details.requestingUrl.indexOf(SERVER_ORIGIN) === 0;
@@ -780,5 +946,12 @@ if (!hasSingleInstanceLock) {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 
-  app.on('window-all-closed', () => app.quit());
+  app.on('before-quit', (event) => {
+    if (shutdownComplete) return;
+    event.preventDefault();
+    void prepareForExit();
+  });
+  app.on('window-all-closed', () => {
+    void prepareForExit();
+  });
 }

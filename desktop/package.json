@@ -1,6 +1,6 @@
 {
   "name": "openmaic-desktop",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "private": true,
   "description": "OpenMAIC Windows desktop application",
   "main": "main.js",
@@ -32,6 +32,7 @@
     },
     "files": [
       "main.js",
+      "resource-policy.js",
       "preload.js",
       "loading.html",
       "assets/**"
@@ -50,7 +51,9 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ],
       "icon": "build/icon.ico",

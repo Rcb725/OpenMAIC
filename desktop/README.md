@@ -24,7 +24,11 @@ For a faster unpacked build, use npm run dist:dir.
 
 The app stores its Compose files, database password, instance secret, and openmaic.yml in Electron's user-data directory. On Windows this is normally %APPDATA%\OpenMAIC\runtime.
 
-Course data remains in the Docker volumes openmaic_openmaic-data and openmaic_openmaic-postgres. Closing the desktop window leaves generation running in the local service. Uninstalling the application keeps these volumes unless they are removed separately.
+Course data remains in the Docker volumes openmaic_openmaic-data and openmaic_openmaic-postgres. When the desktop window closes, the app stops only the OpenMAIC containers and keeps their volumes. This releases the local service and database memory while preserving courses, settings, and generated media. Uninstalling the application also keeps these volumes unless they are removed separately.
+
+The application checks whether OpenMAIC is already healthy before starting Docker. This lets it reuse an existing local server without reloading images or restarting the database. The **资源** menu controls the shutdown policy. By default, the app stops its local stack on exit. It also stops Docker Desktop only when this launch started Docker and no other containers are running. If another Docker project is active, Docker remains running. Turn either option off when a generation should continue in the background after the window closes.
+
+The local stack uses about 260 MiB while OpenMAIC is running. Docker Desktop, WSL, and Electron also have their own baseline memory cost, so closing the window is the most effective way to release memory when OpenMAIC is not in use. The full server and PostgreSQL data model still require Docker; this desktop build does not replace them with an in-process database.
 
 Model providers can be configured in the app under Settings. Editing %APPDATA%\OpenMAIC\runtime\openmaic.yml is also supported; restart the app after changing it.
 
@@ -32,4 +36,4 @@ The Windows build enables the system's built-in speech synthesis and dictation a
 
 ## Troubleshooting
 
-The app writes startup diagnostics to %APPDATA%\OpenMAIC\openmaic-desktop.log. If Docker Desktop is not running, the startup screen waits for it and offers a retry button.
+The app writes startup diagnostics to %APPDATA%\OpenMAIC\openmaic-desktop.log. Shutdown preferences are stored in %APPDATA%\OpenMAIC\desktop-settings.json. If Docker Desktop is not running, the startup screen waits for it and offers a retry button.

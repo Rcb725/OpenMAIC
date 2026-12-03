@@ -1,0 +1,67 @@
+{
+  "name": "openmaic-desktop",
+  "version": "1.6.0",
+  "private": true,
+  "description": "OpenMAIC Windows desktop application",
+  "main": "main.js",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "author": "OpenMAIC",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "make-icon": "node scripts/make-icon.mjs",
+    "prepare-resources": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-resources.ps1",
+    "dist:dir": "npm run make-icon && electron-builder --win dir",
+    "dist": "npm run make-icon && electron-builder --win nsis"
+  },
+  "devDependencies": {
+    "electron": "45.6.0",
+    "electron-builder": "26.18.0",
+    "png-to-ico": "3.0.2"
+  },
+  "build": {
+    "appId": "chat.maic.openmaic",
+    "productName": "OpenMAIC",
+    "artifactName": "OpenMAIC-Setup-${version}-${arch}.${ext}",
+    "asar": true,
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "loading.html",
+      "assets/**"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/runtime",
+        "to": "runtime"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "OpenMAIC",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico"
+    }
+  }
+}

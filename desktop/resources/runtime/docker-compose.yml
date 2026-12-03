@@ -1,0 +1,39 @@
+services:
+  openmaic:
+    image: openmaic-openmaic:latest
+    ports:
+      - '${OPENMAIC_PUBLISH_ADDRESS:-127.0.0.1}:${OPENMAIC_PORT:-3000}:3000'
+    env_file:
+      - docker-compose.defaults.env
+      - .env.local
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - OPENMAIC_PUBLISH_ADDRESS=127.0.0.1
+      - RENDER_SERVICE_URL=http://render-service:9000
+      - RENDER_QUEUE_MAX_JOBS_PER_OWNER=0
+    volumes:
+      - ./openmaic.yml:/app/openmaic.yml:ro
+      - openmaic-data:/app/data
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_DB=openmaic
+      - POSTGRES_USER=openmaic
+      - POSTGRES_PASSWORD=${PERSISTENCE_POSTGRES_PASSWORD:-openmaic-dev}
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U openmaic -d openmaic']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    volumes:
+      - openmaic-postgres:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  openmaic-data:
+  openmaic-postgres:

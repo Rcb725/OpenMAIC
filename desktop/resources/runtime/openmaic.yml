@@ -1,0 +1,3 @@
+# OpenMAIC model configuration.
+# Add a provider and slot here, or configure model services in the app.
+# See openmaic.example.yml in the source repository for examples.

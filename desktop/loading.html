@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OpenMAIC</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+        background: #f6f5fb;
+        color: #242132;
+      }
+      * { box-sizing: border-box; }
+      body {
+        min-height: 100vh;
+        margin: 0;
+        display: grid;
+        place-items: center;
+        background:
+          radial-gradient(circle at 20% 15%, rgba(112, 91, 226, 0.18), transparent 34%),
+          radial-gradient(circle at 82% 82%, rgba(76, 175, 174, 0.13), transparent 30%),
+          #f7f6fb;
+      }
+      main {
+        width: min(520px, calc(100vw - 48px));
+        padding: 42px 44px 38px;
+        border: 1px solid rgba(70, 56, 133, 0.12);
+        border-radius: 24px;
+        background: rgba(255, 255, 255, 0.88);
+        box-shadow: 0 24px 80px rgba(45, 35, 90, 0.14);
+      }
+      .brand { display: flex; align-items: center; gap: 16px; }
+      .brand img { width: 58px; height: 58px; }
+      h1 { margin: 0; font-size: 27px; letter-spacing: -0.02em; }
+      .subtitle { margin: 5px 0 0; color: #6a657e; font-size: 14px; }
+      .track { margin-top: 34px; height: 6px; overflow: hidden; border-radius: 99px; background: #ebe8f5; }
+      .bar { width: 18%; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #6d58d9, #46aaa3); animation: slide 1.55s ease-in-out infinite; }
+      .status { margin-top: 16px; min-height: 24px; font-size: 15px; font-weight: 600; }
+      .detail { margin-top: 7px; min-height: 22px; color: #777186; font-size: 13px; line-height: 1.55; }
+      .error { display: none; margin-top: 22px; padding: 16px; border-radius: 14px; background: #fff1f0; color: #8e2e2e; font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
+      button { display: none; margin-top: 18px; padding: 11px 20px; border: 0; border-radius: 11px; background: #6551ce; color: white; font: inherit; font-weight: 650; cursor: pointer; }
+      button:hover { background: #5542b5; }
+      body.error-state .bar { animation: none; background: #c25c5c; }
+      body.error-state .error, body.error-state button { display: block; }
+      @keyframes slide { 0% { transform: translateX(-120%); } 55% { transform: translateX(330%); } 100% { transform: translateX(560%); } }
+      @media (prefers-color-scheme: dark) {
+        :root { background: #15131d; color: #f4f1fb; }
+        body { background: radial-gradient(circle at 20% 15%, rgba(112, 91, 226, 0.22), transparent 34%), radial-gradient(circle at 82% 82%, rgba(76, 175, 174, 0.12), transparent 30%), #15131d; }
+        main { background: rgba(30, 27, 42, 0.92); border-color: rgba(255, 255, 255, 0.08); box-shadow: 0 24px 80px rgba(0, 0, 0, 0.35); }
+        .subtitle, .detail { color: #aaa4bd; }
+        .track { background: #373246; }
+        .error { background: #3c2427; color: #ffc7c7; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="brand">
+        <img src="assets/icon.png" alt="" />
+        <div>
+          <h1>OpenMAIC</h1>
+          <p class="subtitle">AI 互动课堂</p>
+        </div>
+      </div>
+      <div class="track"><div class="bar"></div></div>
+      <div class="status" id="status">正在启动 OpenMAIC…</div>
+      <div class="detail" id="detail"></div>
+      <div class="error" id="error"></div>
+      <button id="retry" type="button">重试</button>
+    </main>
+    <script>
+      const status = document.getElementById('status');
+      const detail = document.getElementById('detail');
+      const error = document.getElementById('error');
+      const retry = document.getElementById('retry');
+      window.openmaicDesktop?.onStatus((payload) => {
+        if (payload.state === 'error') {
+          document.body.classList.add('error-state');
+          status.textContent = payload.status || '启动失败';
+          detail.textContent = '';
+          error.textContent = payload.message || '未知错误';
+          return;
+        }
+        document.body.classList.remove('error-state');
+        status.textContent = payload.status || '正在启动 OpenMAIC…';
+        detail.textContent = payload.detail || '';
+      });
+      retry.addEventListener('click', () => {
+        document.body.classList.remove('error-state');
+        status.textContent = '正在重试…';
+        detail.textContent = '';
+        error.textContent = '';
+        window.openmaicDesktop?.retry();
+      });
+    </script>
+  </body>
+</html>
